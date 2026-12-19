@@ -84,9 +84,8 @@ def _build_llm(settings: Settings) -> BaseChatModel:
 
         return ChatGoogleGenerativeAI(
             model=settings.model_name,
-            temperature=settings.temperature,
             google_api_key=api_key,
-            timeout=30,
+            timeout=60,
             max_retries=2,
         )
 
@@ -227,12 +226,17 @@ def run_agent_turn(
             "error": None,
         }
     except Exception as exc:
-        logger.error("Agent turn failed (%s): %s", type(exc).__name__, exc)
-        return {
-            "output": _friendly_error_message(exc),
-            "tools_used": [],
-            "error": type(exc).__name__,
-        }
+    logger.exception(
+        "Agent turn failed. Provider=%s Model=%s",
+        (settings or load_settings()).llm_provider,
+        (settings or load_settings()).model_name,
+    )
+
+    return {
+        "output": _friendly_error_message(exc),
+        "tools_used": [],
+        "error": type(exc).__name__,
+    }
 
 
 def messages_to_history(messages: list[dict[str, str]]) -> list[BaseMessage]:
