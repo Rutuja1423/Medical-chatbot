@@ -290,6 +290,7 @@ def run_agent_turn(
             "tools_used": tools_used,
             "error": None,
         }
+    
     except Exception as exc:
         provider = active_settings.llm_provider if active_settings else "unknown"
         model = active_settings.model_name if active_settings else "unknown"
@@ -304,7 +305,6 @@ def run_agent_turn(
             "tools_used": [],
             "error": type(exc).__name__,
         }
-
 
 def messages_to_history(messages: list[dict[str, str]]) -> list[BaseMessage]:
     """Convert Streamlit-style {role, content} messages into LangChain BaseMessage objects."""
