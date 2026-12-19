@@ -8,9 +8,9 @@ from unittest.mock import MagicMock, patch
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, HumanMessage
 
-from agent import SYSTEM_PROMPT, run_agent_turn
+from agent import SYSTEM_PROMPT, _friendly_error_message, extract_text_output, run_agent_turn
 from api import app
-from config import Settings
+from config import DEFAULT_MODELS, Settings, hash_passcode_sha256, load_settings
 from database import init_db
 
 
@@ -21,10 +21,51 @@ def test_system_prompt_contains_mandatory_guardrails() -> None:
     assert "never recommend medical treatments" in lowered
     assert "never interpret laboratory reports" in lowered
     assert "112" in SYSTEM_PROMPT
-    assert "list_doctors_and_slots" in SYSTEM_PROMPT
+    assert "list_doctors" in SYSTEM_PROMPT
+    assert "get_available_slots" in SYSTEM_PROMPT
+    assert "book_appointment" in SYSTEM_PROMPT
     assert "explicit confirmation" in lowered
     assert "chat_history" in SYSTEM_PROMPT
-    assert "never expose" in lowered or "never reveal" in lowered
+    assert "never reveal" in lowered
+
+
+def test_extract_text_output_handles_gemini_content_blocks() -> None:
+    assert extract_text_output("Plain text") == "Plain text"
+    assert (
+        extract_text_output(
+            [
+                {"type": "text", "text": "Dr. Sharma is available."},
+                {"type": "text", "text": "Please confirm your booking."},
+            ]
+        )
+        == "Dr. Sharma is available.\n\nPlease confirm your booking."
+    )
+    assert extract_text_output(None) == ""
+
+
+def test_retired_gemini_model_and_mismatch_auto_fallback(monkeypatch) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "google")
+    monkeypatch.setenv("MODEL_NAME", "gemini-2.0-flash")
+    monkeypatch.setenv("GOOGLE_API_KEY", "AIza-fake-test-key-123456")
+    loaded = load_settings()
+    assert loaded.model_name == DEFAULT_MODELS["google"]
+
+    monkeypatch.setenv("MODEL_NAME", "gpt-4o-mini")
+    loaded_mismatch = load_settings()
+    assert loaded_mismatch.model_name == DEFAULT_MODELS["google"]
+
+
+def test_staff_passcode_hashing_verification() -> None:
+    hashed = hash_passcode_sha256("demo-secret-99")
+    s = Settings(staff_passcode_hash=hashed)
+    assert s.is_admin_enabled() is True
+    assert s.verify_staff_passcode("demo-secret-99") is True
+    assert s.verify_staff_passcode("wrong-passcode") is False
+
+
+def test_friendly_error_message_for_404_model() -> None:
+    msg = _friendly_error_message(RuntimeError("404 models/gemini-2.0-flash not found"))
+    assert "gemini-3.8-flash" in msg
 
 
 def test_medical_advice_refusal_with_mocked_executor(tmp_path: Path) -> None:

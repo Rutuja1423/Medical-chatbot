@@ -19,6 +19,9 @@ from database import (
     DoctorNotFoundError,
     DuplicateBookingError,
     SlotUnavailableError,
+    add_doctor,
+    add_doctor_slot,
+    block_doctor_slot,
     book_appointment,
     cancel_appointment,
     get_booking,
@@ -27,6 +30,10 @@ from database import (
     list_audit_logs,
     list_doctors,
     reschedule_appointment,
+    set_doctor_active,
+    unblock_doctor_slot,
+    update_doctor,
+    update_doctor_slot,
 )
 from validation import ValidationError
 
@@ -251,3 +258,100 @@ def test_doctor_insert_and_retrieval_via_sql(temp_db: str) -> None:
     assert len(neuro) == 1
     assert neuro[0]["name"] == "Dr. Menon"
     assert neuro[0]["available_slots"] == [future_slot]
+
+
+def test_staff_doctor_and_slot_management_protects_booked_slots(temp_db: str) -> None:
+    extra_slot = (datetime.now() + timedelta(days=6)).replace(hour=10, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+    alt_slot = (datetime.now() + timedelta(days=6)).replace(hour=14, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+
+    # Add doctor with initial slot.
+    created = add_doctor(
+        name="Dr. Kapoor",
+        specialty="Orthopedics",
+        designation="Senior Orthopedic Surgeon",
+        experience_years=15,
+        description="Joint and sports injury specialist.",
+        initial_slots=[extra_slot],
+        db_path=temp_db,
+    )
+    doc_id = created["id"]
+
+    # Edit doctor metadata.
+    updated = update_doctor(
+        doctor_id=doc_id,
+        name="Dr. Kapoor",
+        specialty="Orthopedics",
+        designation="Head of Orthopedics",
+        experience_years=18,
+        description="Lead orthopedic consultant.",
+        db_path=temp_db,
+    )
+    assert updated["experience_years"] == 18
+    assert updated["designation"] == "Head of Orthopedics"
+
+    # Add second slot, block it, reopen it.
+    add_doctor_slot(doc_id, alt_slot, db_path=temp_db)
+    blocked = block_doctor_slot(doc_id, alt_slot, db_path=temp_db)
+    assert alt_slot not in blocked["available_slots"]
+    assert alt_slot in blocked["blocked_slots"]
+
+    reopened = unblock_doctor_slot(doc_id, alt_slot, db_path=temp_db)
+    assert alt_slot in reopened["available_slots"]
+    assert alt_slot not in reopened["blocked_slots"]
+
+    # Book first slot, then verify staff cannot edit or block it directly.
+    book_appointment(
+        patient_name="Arjun Verma",
+        phone="9876543210",
+        doctor_name="Dr. Kapoor",
+        slot_time=extra_slot,
+        db_path=temp_db,
+    )
+    with pytest.raises(SlotUnavailableError):
+        block_doctor_slot(doc_id, extra_slot, db_path=temp_db)
+    with pytest.raises(SlotUnavailableError):
+        update_doctor_slot(
+            doc_id,
+            extra_slot,
+            (datetime.now() + timedelta(days=7)).replace(hour=10, minute=0, second=0, microsecond=0).isoformat(timespec="seconds"),
+            db_path=temp_db,
+        )
+
+    # Deactivate doctor -> hidden from active patient search, retained for staff.
+    set_doctor_active(doc_id, False, db_path=temp_db)
+    assert list_doctors(specialty="Orthopedics", db_path=temp_db, active_only=True) == []
+    assert len(list_doctors(specialty="Orthopedics", db_path=temp_db, active_only=False)) == 1
+
+    # Verify audit trail captured staff operations.
+    actions = {log["action"] for log in list_audit_logs(db_path=temp_db)}
+    assert {
+        "DOCTOR_ADDED",
+        "DOCTOR_UPDATED",
+        "SLOT_ADDED",
+        "SLOT_BLOCKED",
+        "SLOT_UNBLOCKED",
+        "DOCTOR_STATUS_CHANGED",
+        "BOOKED",
+    }.issubset(actions)
+
+
+def test_legacy_database_migration_preserves_existing_rows(tmp_path: Path) -> None:
+    legacy_db = str(tmp_path / "legacy.db")
+    future_slot = (datetime.now() + timedelta(days=3)).replace(hour=11, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+    with sqlite3.connect(legacy_db) as conn:
+        conn.execute(
+            "CREATE TABLE doctors (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, specialty TEXT NOT NULL, available_slots TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO doctors (name, specialty, available_slots) VALUES (?, ?, ?)",
+            ("Dr. Sharma", "Cardiology", json.dumps([future_slot])),
+        )
+        conn.commit()
+
+    # Running init_db migrates the legacy schema safely without wiping Dr. Sharma's slot.
+    init_db(legacy_db)
+    sharma = list_doctors(specialty="Dr. Sharma", db_path=legacy_db)[0]
+    assert sharma["available_slots"] == [future_slot]
+    assert sharma["designation"] == "Senior Consultant Cardiologist"
+    assert sharma["experience_years"] == 16
+    assert sharma["is_active"] is True

@@ -1,7 +1,8 @@
 """SQLite persistence layer for MediBook AI.
 
 Designed with parameterized queries, explicit BEGIN IMMEDIATE transactions,
-and a repository-style interface that can later be migrated to PostgreSQL.
+idempotent schema migrations, and a repository-style interface that can later
+be migrated to PostgreSQL.
 """
 
 from __future__ import annotations
@@ -60,12 +61,70 @@ class AuthorizationError(DatabaseError):
     """Raised when caller verification details do not match the booking owner."""
 
 
+# Rich profile defaults for the initial seeded hospital team.
+_SEED_DOCTOR_PROFILES: dict[str, dict[str, Any]] = {
+    "Dr. Sharma": {
+        "specialty": "Cardiology",
+        "designation": "Senior Consultant Cardiologist",
+        "experience_years": 16,
+        "description": (
+            "Specializes in preventive cardiology, hypertension management, "
+            "and comprehensive cardiac consultations."
+        ),
+        "avatar_initials": "DS",
+        "slot_offsets": [(1, 10, 0), (2, 11, 30), (3, 15, 0)],
+    },
+    "Dr. Mehta": {
+        "specialty": "Cardiology",
+        "designation": "Interventional Cardiologist",
+        "experience_years": 12,
+        "description": (
+            "Focuses on heart rhythm evaluation, diagnostic follow-ups, "
+            "and evidence-based vascular care."
+        ),
+        "avatar_initials": "DM",
+        "slot_offsets": [(1, 14, 0), (2, 16, 0), (4, 10, 30)],
+    },
+    "Dr. Iyer": {
+        "specialty": "Dermatology",
+        "designation": "Consultant Dermatologist",
+        "experience_years": 10,
+        "description": (
+            "Experienced in clinical dermatology, skin allergy assessments, "
+            "and routine dermatological check-ups."
+        ),
+        "avatar_initials": "DI",
+        "slot_offsets": [(1, 11, 0), (2, 15, 30), (3, 10, 0)],
+    },
+    "Dr. Rao": {
+        "specialty": "General",
+        "designation": "Chief General Physician",
+        "experience_years": 14,
+        "description": (
+            "Provides primary adult consultations, routine health evaluations, "
+            "and coordinated specialist referrals."
+        ),
+        "avatar_initials": "DR",
+        "slot_offsets": [(1, 9, 30), (1, 16, 30), (2, 10, 0)],
+    },
+}
+
+
 def _default_db_path() -> str:
     return load_settings().resolved_database_path()
 
 
-def _utc_now_iso() -> str:
+def _now_iso() -> str:
     return datetime.now().replace(microsecond=0).isoformat(timespec="seconds")
+
+
+def _compute_initials(name: str) -> str:
+    parts = [p for p in str(name).replace(".", " ").split() if p]
+    if not parts:
+        return "DR"
+    if len(parts) == 1:
+        return parts[0][:2].upper()
+    return f"{parts[0][0]}{parts[-1][0]}".upper()
 
 
 def _build_seed_slots(day_offsets_hours: list[tuple[int, int, int]]) -> list[str]:
@@ -76,32 +135,6 @@ def _build_seed_slots(day_offsets_hours: list[tuple[int, int, int]]) -> list[str
         slot = today + timedelta(days=days_ahead, hours=hour, minutes=minute)
         slots.append(slot.isoformat(timespec="seconds"))
     return sorted(slots)
-
-
-def _get_seed_doctors() -> list[tuple[str, str, list[str]]]:
-    """Return initial dummy hospital doctors with realistic future slots."""
-    return [
-        (
-            "Dr. Sharma",
-            "Cardiology",
-            _build_seed_slots([(1, 10, 0), (2, 11, 30), (3, 15, 0)]),
-        ),
-        (
-            "Dr. Mehta",
-            "Cardiology",
-            _build_seed_slots([(1, 14, 0), (2, 16, 0), (4, 10, 30)]),
-        ),
-        (
-            "Dr. Iyer",
-            "Dermatology",
-            _build_seed_slots([(1, 11, 0), (2, 15, 30), (3, 10, 0)]),
-        ),
-        (
-            "Dr. Rao",
-            "General",
-            _build_seed_slots([(1, 9, 30), (1, 16, 30), (2, 10, 0)]),
-        ),
-    ]
 
 
 @contextmanager
@@ -145,12 +178,29 @@ def _record_audit_log(
         INSERT INTO audit_logs (booking_id, action, timestamp, details)
         VALUES (?, ?, ?, ?)
         """,
-        (booking_id, action, _utc_now_iso(), details),
+        (booking_id, action, _now_iso(), details),
     )
 
 
+def _ensure_column(
+    conn: sqlite3.Connection,
+    table_name: str,
+    column_name: str,
+    column_def: str,
+) -> None:
+    """Idempotently add a column to an existing SQLite table."""
+    existing = {
+        row["name"]
+        for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    }
+    if column_name not in existing:
+        conn.execute(
+            f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_def}"
+        )
+
+
 def init_db(db_path: Optional[str] = None) -> str:
-    """Create database tables, indexes, and idempotently seed default doctors."""
+    """Create tables, migrate legacy columns, create indexes, and seed doctors."""
     resolved = db_path if db_path is not None else _default_db_path()
 
     with get_connection(resolved) as conn:
@@ -163,9 +213,29 @@ def init_db(db_path: Optional[str] = None) -> str:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL UNIQUE,
                     specialty TEXT NOT NULL,
-                    available_slots TEXT NOT NULL
+                    available_slots TEXT NOT NULL,
+                    designation TEXT NOT NULL DEFAULT '',
+                    experience_years INTEGER NOT NULL DEFAULT 5,
+                    description TEXT NOT NULL DEFAULT '',
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    blocked_slots TEXT NOT NULL DEFAULT '[]',
+                    avatar_initials TEXT NOT NULL DEFAULT ''
                 )
                 """
+            )
+
+            # Safe in-place migration for existing hospital.db files.
+            _ensure_column(conn, "doctors", "designation", "TEXT NOT NULL DEFAULT ''")
+            _ensure_column(
+                conn, "doctors", "experience_years", "INTEGER NOT NULL DEFAULT 5"
+            )
+            _ensure_column(conn, "doctors", "description", "TEXT NOT NULL DEFAULT ''")
+            _ensure_column(conn, "doctors", "is_active", "INTEGER NOT NULL DEFAULT 1")
+            _ensure_column(
+                conn, "doctors", "blocked_slots", "TEXT NOT NULL DEFAULT '[]'"
+            )
+            _ensure_column(
+                conn, "doctors", "avatar_initials", "TEXT NOT NULL DEFAULT ''"
             )
 
             conn.execute(
@@ -200,6 +270,9 @@ def init_db(db_path: Optional[str] = None) -> str:
                 "CREATE INDEX IF NOT EXISTS idx_doctors_specialty ON doctors (specialty)"
             )
             conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_doctors_active ON doctors (is_active)"
+            )
+            conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_appointments_doctor_slot ON appointments (doctor_name, slot_time)"
             )
             conn.execute(
@@ -219,14 +292,52 @@ def init_db(db_path: Optional[str] = None) -> str:
                 "CREATE INDEX IF NOT EXISTS idx_audit_logs_booking_id ON audit_logs (booking_id)"
             )
 
-            # Idempotent doctor seeding.
-            for name, specialty, slots in _get_seed_doctors():
+            # Idempotent doctor seeding + metadata backfill for existing DBs.
+            for name, meta in _SEED_DOCTOR_PROFILES.items():
+                slots = _build_seed_slots(meta["slot_offsets"])
                 conn.execute(
                     """
-                    INSERT OR IGNORE INTO doctors (name, specialty, available_slots)
-                    VALUES (?, ?, ?)
+                    INSERT OR IGNORE INTO doctors (
+                        name, specialty, available_slots, designation,
+                        experience_years, description, is_active,
+                        blocked_slots, avatar_initials
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 1, '[]', ?)
                     """,
-                    (name, specialty, json.dumps(slots)),
+                    (
+                        name,
+                        meta["specialty"],
+                        json.dumps(slots),
+                        meta["designation"],
+                        meta["experience_years"],
+                        meta["description"],
+                        meta["avatar_initials"],
+                    ),
+                )
+                # Backfill blank metadata on migrated rows without overwriting staff edits.
+                conn.execute(
+                    """
+                    UPDATE doctors
+                    SET designation = CASE WHEN TRIM(designation) = '' THEN ? ELSE designation END,
+                        description = CASE WHEN TRIM(description) = '' THEN ? ELSE description END,
+                        avatar_initials = CASE WHEN TRIM(avatar_initials) = '' THEN ? ELSE avatar_initials END
+                    WHERE name = ?
+                    """,
+                    (
+                        meta["designation"],
+                        meta["description"],
+                        meta["avatar_initials"],
+                        name,
+                    ),
+                )
+                # Update default experience for seeded doctors if still unset.
+                conn.execute(
+                    """
+                    UPDATE doctors
+                    SET experience_years = ?
+                    WHERE name = ? AND experience_years = 5
+                    """,
+                    (meta["experience_years"], name),
                 )
 
             conn.execute("COMMIT")
@@ -238,14 +349,16 @@ def init_db(db_path: Optional[str] = None) -> str:
             raise DatabaseError("Database initialization failed.") from exc
 
 
-def _parse_slots_json(raw_slots: str) -> list[str]:
-    """Safely deserialize a doctor's available_slots JSON text column."""
+def _parse_slots_json(raw_slots: Optional[str]) -> list[str]:
+    """Safely deserialize a JSON text list of ISO slot strings."""
+    if not raw_slots:
+        return []
     try:
         data = json.loads(raw_slots)
         if isinstance(data, list):
             return [str(item) for item in data]
     except (json.JSONDecodeError, TypeError):
-        logger.warning("Malformed available_slots JSON encountered in doctors table.")
+        logger.warning("Malformed slot JSON encountered in doctors table.")
     return []
 
 
@@ -255,84 +368,603 @@ def _find_doctor_row(
     """Look up a doctor row case-insensitively by full or trimmed name."""
     cleaned = doctor_name.strip()
     row = conn.execute(
-        "SELECT id, name, specialty, available_slots FROM doctors WHERE LOWER(name) = LOWER(?)",
+        "SELECT * FROM doctors WHERE LOWER(name) = LOWER(?)",
         (cleaned,),
     ).fetchone()
     if row is not None:
         return row
 
-    # Support convenience queries like "Sharma" matching "Dr. Sharma".
     if not cleaned.lower().startswith("dr"):
         row = conn.execute(
-            "SELECT id, name, specialty, available_slots FROM doctors WHERE LOWER(name) = LOWER(?)",
+            "SELECT * FROM doctors WHERE LOWER(name) = LOWER(?)",
             (f"Dr. {cleaned}",),
         ).fetchone()
     return row
+
+
+def _row_to_doctor_dict(
+    row: sqlite3.Row,
+    include_past: bool = False,
+) -> dict[str, Any]:
+    """Convert a doctors table row into a rich API/UI dictionary."""
+    now = datetime.now().replace(tzinfo=None)
+    raw_slots = _parse_slots_json(row["available_slots"])
+    raw_blocked = _parse_slots_json(row["blocked_slots"])
+
+    filtered_slots: list[str] = []
+    for slot in sorted(set(raw_slots)):
+        try:
+            slot_dt = parse_slot_datetime(slot)
+            if include_past or slot_dt > now:
+                filtered_slots.append(normalize_slot_iso(slot))
+        except ValidationError:
+            continue
+
+    normalized_blocked: list[str] = []
+    for slot in sorted(set(raw_blocked)):
+        try:
+            normalized_blocked.append(normalize_slot_iso(slot))
+        except ValidationError:
+            continue
+
+    name = row["name"]
+    initials = (row["avatar_initials"] or "").strip() or _compute_initials(name)
+    designation = (row["designation"] or "").strip() or f"{row['specialty']} Specialist"
+    description = (row["description"] or "").strip() or (
+        f"Available for {row['specialty'].lower()} consultations and follow-up visits."
+    )
+
+    return {
+        "id": row["id"],
+        "name": name,
+        "specialty": row["specialty"],
+        "designation": designation,
+        "experience_years": int(row["experience_years"] or 0),
+        "description": description,
+        "is_active": bool(row["is_active"]),
+        "avatar_initials": initials,
+        "available_slots": filtered_slots,
+        "blocked_slots": normalized_blocked,
+        "formatted_slots": [
+            {"iso": s, "display": format_slot_display(s)}
+            for s in filtered_slots
+        ],
+    }
 
 
 def list_doctors(
     specialty: str = "",
     db_path: Optional[str] = None,
     include_past: bool = False,
+    active_only: bool = True,
 ) -> list[dict[str, Any]]:
     """Retrieve doctors and their available appointment slots from SQLite."""
-    query_specialty = (specialty or "").strip()
-    is_general_search = query_specialty.lower() in {"", "all", "any", "everything"}
-    now = datetime.now().replace(tzinfo=None)
+    query = (specialty or "").strip()
+    is_general = query.lower() in {"", "all", "any", "everything"}
+
+    conditions: list[str] = []
+    params: list[Any] = []
+
+    if active_only:
+        conditions.append("is_active = 1")
+    if not is_general:
+        conditions.append("(LOWER(specialty) LIKE LOWER(?) OR LOWER(name) LIKE LOWER(?))")
+        params.extend([f"%{query}%", f"%{query}%"])
+
+    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    sql = f"SELECT * FROM doctors {where_clause} ORDER BY specialty, name"
 
     with get_connection(db_path) as conn:
-        if is_general_search:
-            rows = conn.execute(
-                "SELECT id, name, specialty, available_slots FROM doctors ORDER BY specialty, name"
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT id, name, specialty, available_slots
-                FROM doctors
-                WHERE LOWER(specialty) LIKE LOWER(?) OR LOWER(name) LIKE LOWER(?)
-                ORDER BY specialty, name
-                """,
-                (f"%{query_specialty}%", f"%{query_specialty}%"),
-            ).fetchall()
+        rows = conn.execute(sql, params).fetchall()
 
-    results: list[dict[str, Any]] = []
-    for row in rows:
-        raw_slots = _parse_slots_json(row["available_slots"])
-        filtered_slots: list[str] = []
-        for slot in sorted(raw_slots):
-            try:
-                slot_dt = parse_slot_datetime(slot)
-                if include_past or slot_dt > now:
-                    filtered_slots.append(normalize_slot_iso(slot))
-            except ValidationError:
-                continue
-
-        results.append(
-            {
-                "id": row["id"],
-                "name": row["name"],
-                "specialty": row["specialty"],
-                "available_slots": filtered_slots,
-                "formatted_slots": [
-                    {
-                        "iso": s,
-                        "display": format_slot_display(s),
-                    }
-                    for s in filtered_slots
-                ],
-            }
-        )
-    return results
+    return [_row_to_doctor_dict(row, include_past=include_past) for row in rows]
 
 
-def get_specialties(db_path: Optional[str] = None) -> list[str]:
+def get_specialties(
+    db_path: Optional[str] = None,
+    active_only: bool = True,
+) -> list[str]:
     """Return a sorted list of distinct hospital specialties."""
+    sql = (
+        "SELECT DISTINCT specialty FROM doctors WHERE is_active = 1 ORDER BY specialty"
+        if active_only
+        else "SELECT DISTINCT specialty FROM doctors ORDER BY specialty"
+    )
+    with get_connection(db_path) as conn:
+        rows = conn.execute(sql).fetchall()
+    return [row["specialty"] for row in rows]
+
+
+def add_doctor(
+    name: str,
+    specialty: str,
+    designation: str = "",
+    experience_years: int = 5,
+    description: str = "",
+    initial_slots: Optional[list[str]] = None,
+    db_path: Optional[str] = None,
+) -> dict[str, Any]:
+    """Add a new doctor profile to the hospital directory (staff action)."""
+    clean_name = " ".join((name or "").strip().split())
+    clean_spec = " ".join((specialty or "").strip().split())
+    if not clean_name or len(clean_name) < 2:
+        raise ValidationError("Doctor name must be at least 2 characters long.")
+    if not clean_spec:
+        raise ValidationError("Medical specialization cannot be empty.")
+
+    try:
+        exp = int(experience_years)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Experience years must be a valid whole number.") from exc
+    if exp < 0 or exp > 70:
+        raise ValidationError("Experience years must be between 0 and 70.")
+
+    normalized_slots: list[str] = []
+    for raw in initial_slots or []:
+        if raw and str(raw).strip():
+            normalized_slots.append(validate_future_slot(str(raw).strip()))
+    normalized_slots = sorted(set(normalized_slots))
+
+    clean_desig = " ".join((designation or "").strip().split()) or f"{clean_spec} Specialist"
+    clean_desc = " ".join((description or "").strip().split())
+    initials = _compute_initials(clean_name)
+
+    with get_connection(db_path) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if _find_doctor_row(conn, clean_name) is not None:
+                raise ValidationError(f"Doctor '{clean_name}' already exists in the directory.")
+
+            cursor = conn.execute(
+                """
+                INSERT INTO doctors (
+                    name, specialty, available_slots, designation,
+                    experience_years, description, is_active,
+                    blocked_slots, avatar_initials
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 1, '[]', ?)
+                """,
+                (
+                    clean_name,
+                    clean_spec,
+                    json.dumps(normalized_slots),
+                    clean_desig,
+                    exp,
+                    clean_desc,
+                    initials,
+                ),
+            )
+            doc_id = cursor.lastrowid
+            _record_audit_log(
+                conn,
+                booking_id=None,
+                action="DOCTOR_ADDED",
+                details=f"Added doctor {clean_name} ({clean_spec}, {exp} yrs exp)",
+            )
+            row = conn.execute("SELECT * FROM doctors WHERE id = ?", (doc_id,)).fetchone()
+            conn.execute("COMMIT")
+            return _row_to_doctor_dict(row)
+        except (ValidationError,):
+            conn.execute("ROLLBACK")
+            raise
+        except sqlite3.IntegrityError as exc:
+            conn.execute("ROLLBACK")
+            raise ValidationError(f"Doctor '{clean_name}' already exists.") from exc
+        except sqlite3.Error as exc:
+            conn.execute("ROLLBACK")
+            logger.error("SQLite error adding doctor: %s", exc)
+            raise DatabaseError("Unable to add doctor right now.") from exc
+
+
+def update_doctor(
+    doctor_id: int,
+    name: str,
+    specialty: str,
+    designation: str,
+    experience_years: int,
+    description: str,
+    db_path: Optional[str] = None,
+) -> dict[str, Any]:
+    """Update doctor metadata while preserving existing appointments and slots."""
+    clean_name = " ".join((name or "").strip().split())
+    clean_spec = " ".join((specialty or "").strip().split())
+    clean_desig = " ".join((designation or "").strip().split())
+    clean_desc = " ".join((description or "").strip().split())
+
+    if not clean_name or len(clean_name) < 2:
+        raise ValidationError("Doctor name must be at least 2 characters long.")
+    if not clean_spec:
+        raise ValidationError("Medical specialization cannot be empty.")
+
+    try:
+        exp = int(experience_years)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("Experience years must be a valid whole number.") from exc
+    if exp < 0 or exp > 70:
+        raise ValidationError("Experience years must be between 0 and 70.")
+
+    initials = _compute_initials(clean_name)
+
+    with get_connection(db_path) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT * FROM doctors WHERE id = ?", (doctor_id,)
+            ).fetchone()
+            if existing is None:
+                raise DoctorNotFoundError("Doctor not found.")
+
+            old_name = existing["name"]
+            if old_name.lower() != clean_name.lower():
+                dup = conn.execute(
+                    "SELECT id FROM doctors WHERE LOWER(name) = LOWER(?) AND id != ?",
+                    (clean_name, doctor_id),
+                ).fetchone()
+                if dup is not None:
+                    raise ValidationError(f"Another doctor named '{clean_name}' already exists.")
+
+            conn.execute(
+                """
+                UPDATE doctors
+                SET name = ?, specialty = ?, designation = ?,
+                    experience_years = ?, description = ?, avatar_initials = ?
+                WHERE id = ?
+                """,
+                (
+                    clean_name,
+                    clean_spec,
+                    clean_desig,
+                    exp,
+                    clean_desc,
+                    initials,
+                    doctor_id,
+                ),
+            )
+            if old_name != clean_name:
+                conn.execute(
+                    "UPDATE appointments SET doctor_name = ? WHERE doctor_name = ?",
+                    (clean_name, old_name),
+                )
+
+            _record_audit_log(
+                conn,
+                booking_id=None,
+                action="DOCTOR_UPDATED",
+                details=f"Updated doctor profile: {clean_name} ({clean_spec}, {exp} yrs exp)",
+            )
+            updated = conn.execute(
+                "SELECT * FROM doctors WHERE id = ?", (doctor_id,)
+            ).fetchone()
+            conn.execute("COMMIT")
+            return _row_to_doctor_dict(updated)
+        except (ValidationError, DoctorNotFoundError):
+            conn.execute("ROLLBACK")
+            raise
+        except sqlite3.Error as exc:
+            conn.execute("ROLLBACK")
+            logger.error("SQLite error updating doctor: %s", exc)
+            raise DatabaseError("Unable to update doctor information.") from exc
+
+
+def set_doctor_active(
+    doctor_id: int,
+    is_active: bool,
+    db_path: Optional[str] = None,
+) -> dict[str, Any]:
+    """Activate or deactivate a doctor without deleting historical appointments."""
+    with get_connection(db_path) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT * FROM doctors WHERE id = ?", (doctor_id,)
+            ).fetchone()
+            if existing is None:
+                raise DoctorNotFoundError("Doctor not found.")
+
+            flag = 1 if is_active else 0
+            conn.execute(
+                "UPDATE doctors SET is_active = ? WHERE id = ?",
+                (flag, doctor_id),
+            )
+            state_label = "activated" if is_active else "deactivated"
+            _record_audit_log(
+                conn,
+                booking_id=None,
+                action="DOCTOR_STATUS_CHANGED",
+                details=f"Doctor {existing['name']} {state_label}",
+            )
+            updated = conn.execute(
+                "SELECT * FROM doctors WHERE id = ?", (doctor_id,)
+            ).fetchone()
+            conn.execute("COMMIT")
+            return _row_to_doctor_dict(updated)
+        except DoctorNotFoundError:
+            conn.execute("ROLLBACK")
+            raise
+        except sqlite3.Error as exc:
+            conn.execute("ROLLBACK")
+            logger.error("SQLite error changing doctor status: %s", exc)
+            raise DatabaseError("Unable to update doctor status.") from exc
+
+
+def add_doctor_slot(
+    doctor_id: int,
+    slot_time: str,
+    db_path: Optional[str] = None,
+) -> dict[str, Any]:
+    """Add a new future available appointment slot for a doctor."""
+    normalized = validate_future_slot(slot_time)
+
+    with get_connection(db_path) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM doctors WHERE id = ?", (doctor_id,)).fetchone()
+            if row is None:
+                raise DoctorNotFoundError("Doctor not found.")
+
+            taken = conn.execute(
+                """
+                SELECT booking_id FROM appointments
+                WHERE doctor_name = ? AND slot_time = ? AND status = 'Confirmed'
+                """,
+                (row["name"], normalized),
+            ).fetchone()
+            if taken is not None:
+                raise SlotUnavailableError(
+                    f"Slot {format_slot_display(normalized)} is already booked ({taken['booking_id']})."
+                )
+
+            available = [normalize_slot_iso(s) for s in _parse_slots_json(row["available_slots"])]
+            blocked = [normalize_slot_iso(s) for s in _parse_slots_json(row["blocked_slots"])]
+
+            if normalized in available:
+                raise ValidationError(
+                    f"Slot {format_slot_display(normalized)} is already in {row['name']}'s schedule."
+                )
+            if normalized in blocked:
+                blocked.remove(normalized)
+
+            available.append(normalized)
+            conn.execute(
+                "UPDATE doctors SET available_slots = ?, blocked_slots = ? WHERE id = ?",
+                (json.dumps(sorted(set(available))), json.dumps(sorted(set(blocked))), doctor_id),
+            )
+            _record_audit_log(
+                conn,
+                booking_id=None,
+                action="SLOT_ADDED",
+                details=f"Added slot {normalized} for {row['name']}",
+            )
+            updated = conn.execute("SELECT * FROM doctors WHERE id = ?", (doctor_id,)).fetchone()
+            conn.execute("COMMIT")
+            return _row_to_doctor_dict(updated)
+        except (ValidationError, DoctorNotFoundError, SlotUnavailableError):
+            conn.execute("ROLLBACK")
+            raise
+        except sqlite3.Error as exc:
+            conn.execute("ROLLBACK")
+            logger.error("SQLite error adding slot: %s", exc)
+            raise DatabaseError("Unable to add appointment slot.") from exc
+
+
+def update_doctor_slot(
+    doctor_id: int,
+    old_slot_time: str,
+    new_slot_time: str,
+    db_path: Optional[str] = None,
+) -> dict[str, Any]:
+    """Update an unbooked available slot to a new future timestamp."""
+    norm_old = normalize_slot_iso(old_slot_time)
+    norm_new = validate_future_slot(new_slot_time)
+    if norm_old == norm_new:
+        raise ValidationError("The new slot time must be different from the current slot.")
+
+    with get_connection(db_path) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM doctors WHERE id = ?", (doctor_id,)).fetchone()
+            if row is None:
+                raise DoctorNotFoundError("Doctor not found.")
+
+            # Prevent mutating any slot that has an active booking.
+            booked_old = conn.execute(
+                """
+                SELECT booking_id FROM appointments
+                WHERE doctor_name = ? AND slot_time = ? AND status = 'Confirmed'
+                """,
+                (row["name"], norm_old),
+            ).fetchone()
+            if booked_old is not None:
+                raise SlotUnavailableError(
+                    "Cannot edit a slot that already has a confirmed booking. Reschedule the appointment instead."
+                )
+
+            booked_new = conn.execute(
+                """
+                SELECT booking_id FROM appointments
+                WHERE doctor_name = ? AND slot_time = ? AND status = 'Confirmed'
+                """,
+                (row["name"], norm_new),
+            ).fetchone()
+            if booked_new is not None:
+                raise SlotUnavailableError(
+                    f"Target slot {format_slot_display(norm_new)} is already booked."
+                )
+
+            available = [normalize_slot_iso(s) for s in _parse_slots_json(row["available_slots"])]
+            blocked = [normalize_slot_iso(s) for s in _parse_slots_json(row["blocked_slots"])]
+            if norm_old not in available:
+                raise SlotUnavailableError("Selected slot is not in available slots.")
+            if norm_new in available:
+                raise ValidationError("Target slot already exists in available slots.")
+
+            available.remove(norm_old)
+            available.append(norm_new)
+            if norm_new in blocked:
+                blocked.remove(norm_new)
+
+            conn.execute(
+                "UPDATE doctors SET available_slots = ?, blocked_slots = ? WHERE id = ?",
+                (json.dumps(sorted(set(available))), json.dumps(sorted(set(blocked))), doctor_id),
+            )
+            _record_audit_log(
+                conn,
+                booking_id=None,
+                action="SLOT_UPDATED",
+                details=f"Updated slot for {row['name']}: {norm_old} -> {norm_new}",
+            )
+            updated = conn.execute("SELECT * FROM doctors WHERE id = ?", (doctor_id,)).fetchone()
+            conn.execute("COMMIT")
+            return _row_to_doctor_dict(updated)
+        except (ValidationError, DoctorNotFoundError, SlotUnavailableError):
+            conn.execute("ROLLBACK")
+            raise
+        except sqlite3.Error as exc:
+            conn.execute("ROLLBACK")
+            logger.error("SQLite error updating slot: %s", exc)
+            raise DatabaseError("Unable to update appointment slot.") from exc
+
+
+def block_doctor_slot(
+    doctor_id: int,
+    slot_time: str,
+    db_path: Optional[str] = None,
+) -> dict[str, Any]:
+    """Block an available slot so patients cannot book it (protects booked slots)."""
+    normalized = normalize_slot_iso(slot_time)
+
+    with get_connection(db_path) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM doctors WHERE id = ?", (doctor_id,)).fetchone()
+            if row is None:
+                raise DoctorNotFoundError("Doctor not found.")
+
+            booked = conn.execute(
+                """
+                SELECT booking_id FROM appointments
+                WHERE doctor_name = ? AND slot_time = ? AND status = 'Confirmed'
+                """,
+                (row["name"], normalized),
+            ).fetchone()
+            if booked is not None:
+                raise SlotUnavailableError(
+                    "This slot has a confirmed appointment and cannot be blocked directly."
+                )
+
+            available = [normalize_slot_iso(s) for s in _parse_slots_json(row["available_slots"])]
+            blocked = [normalize_slot_iso(s) for s in _parse_slots_json(row["blocked_slots"])]
+            if normalized not in available:
+                raise SlotUnavailableError("Slot is not currently available to block.")
+
+            available.remove(normalized)
+            if normalized not in blocked:
+                blocked.append(normalized)
+
+            conn.execute(
+                "UPDATE doctors SET available_slots = ?, blocked_slots = ? WHERE id = ?",
+                (json.dumps(sorted(set(available))), json.dumps(sorted(set(blocked))), doctor_id),
+            )
+            _record_audit_log(
+                conn,
+                booking_id=None,
+                action="SLOT_BLOCKED",
+                details=f"Blocked slot {normalized} for {row['name']}",
+            )
+            updated = conn.execute("SELECT * FROM doctors WHERE id = ?", (doctor_id,)).fetchone()
+            conn.execute("COMMIT")
+            return _row_to_doctor_dict(updated)
+        except (ValidationError, DoctorNotFoundError, SlotUnavailableError):
+            conn.execute("ROLLBACK")
+            raise
+        except sqlite3.Error as exc:
+            conn.execute("ROLLBACK")
+            logger.error("SQLite error blocking slot: %s", exc)
+            raise DatabaseError("Unable to block appointment slot.") from exc
+
+
+def unblock_doctor_slot(
+    doctor_id: int,
+    slot_time: str,
+    db_path: Optional[str] = None,
+) -> dict[str, Any]:
+    """Re-open a previously blocked future slot (never overrides booked slots)."""
+    normalized = validate_future_slot(slot_time)
+
+    with get_connection(db_path) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM doctors WHERE id = ?", (doctor_id,)).fetchone()
+            if row is None:
+                raise DoctorNotFoundError("Doctor not found.")
+
+            booked = conn.execute(
+                """
+                SELECT booking_id FROM appointments
+                WHERE doctor_name = ? AND slot_time = ? AND status = 'Confirmed'
+                """,
+                (row["name"], normalized),
+            ).fetchone()
+            if booked is not None:
+                raise SlotUnavailableError(
+                    "Cannot reopen this slot because it already has a confirmed booking."
+                )
+
+            available = [normalize_slot_iso(s) for s in _parse_slots_json(row["available_slots"])]
+            blocked = [normalize_slot_iso(s) for s in _parse_slots_json(row["blocked_slots"])]
+            if normalized not in blocked:
+                raise SlotUnavailableError("Slot is not in blocked slots.")
+
+            blocked.remove(normalized)
+            if normalized not in available:
+                available.append(normalized)
+
+            conn.execute(
+                "UPDATE doctors SET available_slots = ?, blocked_slots = ? WHERE id = ?",
+                (json.dumps(sorted(set(available))), json.dumps(sorted(set(blocked))), doctor_id),
+            )
+            _record_audit_log(
+                conn,
+                booking_id=None,
+                action="SLOT_UNBLOCKED",
+                details=f"Reopened blocked slot {normalized} for {row['name']}",
+            )
+            updated = conn.execute("SELECT * FROM doctors WHERE id = ?", (doctor_id,)).fetchone()
+            conn.execute("COMMIT")
+            return _row_to_doctor_dict(updated)
+        except (ValidationError, DoctorNotFoundError, SlotUnavailableError):
+            conn.execute("ROLLBACK")
+            raise
+        except sqlite3.Error as exc:
+            conn.execute("ROLLBACK")
+            logger.error("SQLite error unblocking slot: %s", exc)
+            raise DatabaseError("Unable to unblock appointment slot.") from exc
+
+
+def get_booked_slots_for_doctor(
+    doctor_name: str,
+    db_path: Optional[str] = None,
+) -> list[dict[str, str]]:
+    """Return confirmed active appointment slots for a given doctor (PII-free)."""
     with get_connection(db_path) as conn:
         rows = conn.execute(
-            "SELECT DISTINCT specialty FROM doctors ORDER BY specialty"
+            """
+            SELECT booking_id, slot_time, status
+            FROM appointments
+            WHERE LOWER(doctor_name) = LOWER(?) AND status = 'Confirmed'
+            ORDER BY slot_time ASC
+            """,
+            (doctor_name.strip(),),
         ).fetchall()
-    return [row["specialty"] for row in rows]
+    return [
+        {
+            "booking_id": row["booking_id"],
+            "slot_time": row["slot_time"],
+            "slot_display": format_slot_display(row["slot_time"]),
+            "status": row["status"],
+        }
+        for row in rows
+    ]
 
 
 def book_appointment(
@@ -359,12 +991,15 @@ def book_appointment(
                 raise DoctorNotFoundError(
                     f"Doctor '{doctor_name.strip()}' was not found in our hospital directory."
                 )
+            if not bool(doctor_row["is_active"]):
+                raise SlotUnavailableError(
+                    f"{doctor_row['name']} is currently unavailable for new bookings."
+                )
 
             canonical_doctor = doctor_row["name"]
             slots = _parse_slots_json(doctor_row["available_slots"])
             normalized_available = [normalize_slot_iso(s) for s in slots]
 
-            # Prevent duplicate active appointment for the same patient at this slot.
             dup_row = conn.execute(
                 """
                 SELECT booking_id FROM appointments
@@ -377,7 +1012,6 @@ def book_appointment(
                     f"You already have a confirmed appointment ({dup_row['booking_id']}) at {format_slot_display(normalized_slot)}."
                 )
 
-            # Double-booking guard against active appointments for the same doctor & slot.
             taken_row = conn.execute(
                 """
                 SELECT booking_id FROM appointments
@@ -390,16 +1024,12 @@ def book_appointment(
                     f"The slot {format_slot_display(normalized_slot)} with {canonical_doctor} is no longer available."
                 )
 
-            # Remove the booked slot (only the first matching occurrence).
             normalized_available.remove(normalized_slot)
-            updated_slots_json = json.dumps(sorted(normalized_available))
-
             conn.execute(
                 "UPDATE doctors SET available_slots = ? WHERE id = ?",
-                (updated_slots_json, doctor_row["id"]),
+                (json.dumps(sorted(normalized_available)), doctor_row["id"]),
             )
 
-            # Generate a unique booking ID.
             booking_id = generate_booking_id()
             while (
                 conn.execute(
@@ -410,7 +1040,7 @@ def book_appointment(
             ):
                 booking_id = generate_booking_id()
 
-            created_at = _utc_now_iso()
+            created_at = _now_iso()
             conn.execute(
                 """
                 INSERT INTO appointments (
@@ -473,7 +1103,9 @@ def book_appointment(
         except sqlite3.Error as exc:
             conn.execute("ROLLBACK")
             logger.error("SQLite error during booking: %s", exc)
-            raise DatabaseError("A database error occurred while booking your appointment.") from exc
+            raise DatabaseError(
+                "A database error occurred while booking your appointment."
+            ) from exc
 
 
 def cancel_appointment(
@@ -522,15 +1154,18 @@ def cancel_appointment(
                 (clean_booking_id,),
             )
 
-            # Restore the released slot to the doctor's availability.
             doctor_row = _find_doctor_row(conn, appt["doctor_name"])
             if doctor_row is not None:
                 slots = [
                     normalize_slot_iso(s)
                     for s in _parse_slots_json(doctor_row["available_slots"])
                 ]
+                blocked = [
+                    normalize_slot_iso(s)
+                    for s in _parse_slots_json(doctor_row["blocked_slots"])
+                ]
                 restored_slot = normalize_slot_iso(appt["slot_time"])
-                if restored_slot not in slots:
+                if restored_slot not in slots and restored_slot not in blocked:
                     slots.append(restored_slot)
                 conn.execute(
                     "UPDATE doctors SET available_slots = ? WHERE id = ?",
@@ -628,7 +1263,6 @@ def reschedule_appointment(
                     "The new appointment time is the same as your current booking."
                 )
 
-            # Prevent duplicate active appointment for same patient at the new slot.
             dup_row = conn.execute(
                 """
                 SELECT booking_id FROM appointments
@@ -651,6 +1285,10 @@ def reschedule_appointment(
                 normalize_slot_iso(s)
                 for s in _parse_slots_json(doctor_row["available_slots"])
             ]
+            blocked = [
+                normalize_slot_iso(s)
+                for s in _parse_slots_json(doctor_row["blocked_slots"])
+            ]
 
             taken_row = conn.execute(
                 """
@@ -664,9 +1302,8 @@ def reschedule_appointment(
                     f"The slot {format_slot_display(normalized_new_slot)} with {doctor_row['name']} is not available."
                 )
 
-            # Atomically reserve new slot and release old slot.
             slots.remove(normalized_new_slot)
-            if old_slot not in slots:
+            if old_slot not in slots and old_slot not in blocked:
                 slots.append(old_slot)
 
             conn.execute(
@@ -742,9 +1379,12 @@ def get_booking(
     with get_connection(db_path) as conn:
         row = conn.execute(
             """
-            SELECT booking_id, patient_name, phone, doctor_name, slot_time, status, created_at
-            FROM appointments
-            WHERE booking_id = ?
+            SELECT a.booking_id, a.patient_name, a.phone, a.doctor_name,
+                   a.slot_time, a.status, a.created_at,
+                   COALESCE(d.specialty, 'General') AS specialty
+            FROM appointments a
+            LEFT JOIN doctors d ON LOWER(d.name) = LOWER(a.doctor_name)
+            WHERE a.booking_id = ?
             """,
             (clean_booking_id,),
         ).fetchone()
@@ -766,6 +1406,7 @@ def get_booking(
         "patient_name": row["patient_name"],
         "phone_masked": mask_phone(row["phone"]),
         "doctor_name": row["doctor_name"],
+        "specialty": row["specialty"],
         "slot_time": row["slot_time"],
         "slot_display": format_slot_display(row["slot_time"]),
         "status": row["status"],
@@ -778,7 +1419,7 @@ def list_appointments(
     booking_ids: Optional[list[str]] = None,
     mask_pii: bool = True,
 ) -> list[dict[str, Any]]:
-    """List appointments from SQLite, masking sensitive data by default."""
+    """List appointments from SQLite with specialization, masking sensitive data by default."""
     with get_connection(db_path) as conn:
         if booking_ids is not None:
             cleaned_ids = [b.strip().upper() for b in booking_ids if b and b.strip()]
@@ -787,31 +1428,41 @@ def list_appointments(
             placeholders = ",".join("?" for _ in cleaned_ids)
             rows = conn.execute(
                 f"""
-                SELECT booking_id, patient_name, phone, doctor_name, slot_time, status, created_at
-                FROM appointments
-                WHERE booking_id IN ({placeholders})
-                ORDER BY created_at DESC
+                SELECT a.booking_id, a.patient_name, a.phone, a.doctor_name,
+                       a.slot_time, a.status, a.created_at,
+                       COALESCE(d.specialty, 'General') AS specialty
+                FROM appointments a
+                LEFT JOIN doctors d ON LOWER(d.name) = LOWER(a.doctor_name)
+                WHERE a.booking_id IN ({placeholders})
+                ORDER BY a.created_at DESC
                 """,
                 cleaned_ids,
             ).fetchall()
         else:
             rows = conn.execute(
                 """
-                SELECT booking_id, patient_name, phone, doctor_name, slot_time, status, created_at
-                FROM appointments
-                ORDER BY created_at DESC
+                SELECT a.booking_id, a.patient_name, a.phone, a.doctor_name,
+                       a.slot_time, a.status, a.created_at,
+                       COALESCE(d.specialty, 'General') AS specialty
+                FROM appointments a
+                LEFT JOIN doctors d ON LOWER(d.name) = LOWER(a.doctor_name)
+                ORDER BY a.created_at DESC
                 """
             ).fetchall()
 
     results: list[dict[str, Any]] = []
     for row in rows:
+        dt = parse_slot_datetime(row["slot_time"])
         item: dict[str, Any] = {
             "booking_id": row["booking_id"],
             "patient_name": mask_patient_name(row["patient_name"])
             if mask_pii
             else row["patient_name"],
             "doctor_name": row["doctor_name"],
+            "specialty": row["specialty"],
             "slot_time": row["slot_time"],
+            "appointment_date": dt.strftime("%Y-%m-%d"),
+            "appointment_time": dt.strftime("%I:%M %p").lstrip("0"),
             "slot_display": format_slot_display(row["slot_time"]),
             "status": row["status"],
             "created_at": row["created_at"],
@@ -847,4 +1498,6 @@ if __name__ == "__main__":
     doctors = list_doctors(db_path=path)
     for doc in doctors:
         slots_preview = ", ".join(s["display"] for s in doc["formatted_slots"])
-        print(f"  - {doc['name']} ({doc['specialty']}): {slots_preview}")
+        print(
+            f"  - {doc['name']} ({doc['specialty']}, {doc['experience_years']} yrs): {slots_preview}"
+        )

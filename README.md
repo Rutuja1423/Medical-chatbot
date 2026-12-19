@@ -1,68 +1,62 @@
-# 🏥 MediBook AI – Smart Appointment Assistant
+# 🏥 MediBook AI – Hospital Reception Desk & Staff Portal
 
-An Agentic AI hospital receptionist chatbot built with **Python**, **LangChain (`langchain-classic`: `create_tool_calling_agent` + `AgentExecutor`)**, **OpenAI GPT-4o-mini / Google Gemini**, **SQLite3**, **Streamlit**, and **FastAPI**.
+An Agentic AI medical appointment booking system built with **Python**, **Streamlit**, **LangChain (`langchain-classic`: `create_tool_calling_agent` + `AgentExecutor`)**, **Google Gemini (`gemini-3.8-flash`) / OpenAI (`gpt-4o-mini`)**, and **SQLite3** (plus an optional **FastAPI** backend).
 
-> **Important Distinction:** This repository is a **tested portfolio prototype**, not a certified production clinical/healthcare system. It performs hospital appointment management only and never provides medical advice, diagnoses, prescriptions, or treatment recommendations.
+> **Important Distinction:** This repository is a **tested portfolio prototype**, not a certified production healthcare system. It handles appointment reception and scheduling only — never diagnoses, prescriptions, treatment advice, or lab report interpretation.
 
 ---
 
-## 1. Project Overview
-
-**MediBook AI** simulates an intelligent hospital front-desk receptionist that understands natural-language patient requests, searches doctors by specialty, retrieves live appointment availability from SQLite, collects missing patient details across turns, confirms before making changes, books/reschedules/cancels appointments atomically, and checks booking status with phone verification.
-
-## 2. Features
-
-- **Real LangChain Tool-Calling Agent** (`create_tool_calling_agent` + `AgentExecutor` with `temperature=0`)
-- **Five Database-Backed Tools:**
-  - `list_doctors_and_slots`
-  - `book_slot`
-  - `cancel_booking`
-  - `get_booking_status`
-  - `reschedule_booking`
-- **Multi-turn Conversation Memory** using `chat_history` (`MessagesPlaceholder`)
-- **SQLite3 Persistence** with parameterized SQL, `BEGIN IMMEDIATE` transactions, indexes, partial unique index preventing double-bookings, and `audit_logs`
-- **Patient Validation & Privacy:** Indian mobile number normalization (`+91`), name validation, past-slot rejection, booking ID validation, phone verification before revealing/modifying existing bookings, and automatic log redaction
-- **Healthcare-Themed Streamlit UI** with live sidebar doctor availability, privacy-safe bookings list, emergency disclaimer (**112**), and optional **role-gated Admin Dashboard**
-- **Optional FastAPI REST API** (`POST /chat`, `GET /health`)
-- **Automated Pytest Suite** using isolated temporary SQLite databases
-
-## 3. Architecture
+## 1. Overview & Architecture
 
 ```mermaid
 flowchart TD
-    U["Patient / User"] --> UI["Streamlit UI (app.py)"]
-    U --> API["FastAPI REST API (api.py)"]
-    UI --> AG["LangChain AgentExecutor (agent.py)"]
-    API --> AG
-    AG --> LLM["OpenAI GPT-4o-mini or Google Gemini (temp=0)"]
-    AG --> T["StructuredTool Suite (tools.py)"]
-    T --> VAL["Validation Layer (validation.py)"]
+    P["Patient"] --> PD["Patient Reception Desk (app.py)"]
+    S["Hospital Staff"] --> SL["Staff Portal Login & Dashboard (admin_dashboard.py)"]
+    PD --> AG["LangChain AgentExecutor (agent.py)"]
+    API["FastAPI REST API (api.py)"] --> AG
+    AG --> LLM["Google Gemini gemini-3.8-flash / OpenAI gpt-4o-mini"]
+    AG --> T["6 Database-Backed Tools (tools.py)"]
+    T --> V["Validation Layer (validation.py)"]
     T --> DB["SQLite3 Layer (database.py)"]
-    DB --> FILE[("hospital.db: doctors, appointments, audit_logs")]
-    UI --> ADM["Admin Dashboard (admin_dashboard.py)"]
-    ADM --> DB
+    SL --> DB
+    DB --> F[("hospital.db: doctors, appointments, audit_logs")]
 ```
 
-### How the Agentic Workflow Works
+### Patient-Facing Reception Desk
+- Clean white/teal/navy healthcare SaaS layout with a compact top navbar (`MediBook AI`, `Clinic schedule live`, `🔒 Staff portal`).
+- Two-column desktop layout (responsive on mobile):
+  - **Left (~60%):** AI Patient Reception Desk with safety banner, right-aligned patient bubbles, left-aligned AI bubbles, scrollable history, quick-prompt buttons, embedded `Send` composer, and emergency **112** guidance.
+  - **Right (~40%):** Live **Doctor Directory** (`"Find the right care team."`) loaded directly from SQLite with specialty filter, avatar monograms, designations, years of experience, descriptions, live open slot chips, and **`Choose a slot`** selection wired directly into the agent conversation.
 
-1. User sends a natural-language message (e.g., *"I need a cardiologist tomorrow"*).
-2. `AgentExecutor` receives the system prompt guardrails, `chat_history`, and `input`.
-3. The LLM decides whether to answer directly (e.g., medical advice refusal / emergency guidance with **112**) or invoke one or more tools.
-4. Tools validate inputs via `validation.py` and execute transactional SQL queries in `database.py`.
-5. Tool results (JSON) are fed back to the LLM to formulate a grounded, polite receptionist response.
-6. The agent always summarizes details and asks for **explicit confirmation** before booking, cancelling, or rescheduling.
+### Staff Portal Login & Operations Dashboard
+- Split-panel login card (dark navy left summary + white right passcode card with constant-time PBKDF2-SHA256 verification).
+- No appointment data is loaded or rendered prior to authentication.
+- After sign-in, staff share the **exact same `hospital.db`** as the patient desk:
+  - **Global filters:** Date, Doctor, Specialization, Appointment Status (updating KPIs, charts, and tables live).
+  - **KPI cards:** Total appointments, Today's appointments, Upcoming, Cancelled, Doctors, Available slots.
+  - **Appointments:** Searchable/filterable table (phone numbers masked/hidden) with **View**, **Cancel**, and **Reschedule** actions.
+  - **Doctors:** Add, edit (name, specialization, designation, experience, description), and activate/deactivate doctors.
+  - **Slots:** Add, edit unbooked slots, block/reopen slots, and view booked capacity (engine-protected so confirmed bookings cannot be overwritten accidentally).
+  - **Audit History:** Privacy-safe event log of bookings, cancellations, reschedules, doctor edits, and slot changes.
 
-## 4. Technology Stack
+## 2. Agentic AI Backend & Gemini Fix
 
-- **Language:** Python 3.10+
-- **Agentic AI:** LangChain 1.x + `langchain-classic` (`create_tool_calling_agent`, `AgentExecutor`, `ChatPromptTemplate`, `MessagesPlaceholder`, `StructuredTool`)
-- **LLMs:** OpenAI `gpt-4o-mini` (default) or Google Gemini (`gemini-2.0-flash`)
-- **Database:** SQLite3 (with PostgreSQL-ready repository abstraction)
-- **Frontend:** Streamlit + custom CSS + Pandas charts
-- **Backend API:** FastAPI + Uvicorn + Pydantic
-- **Testing & Config:** Pytest, `python-dotenv`, Python `logging`
+Uses `create_tool_calling_agent` + `AgentExecutor` (`temperature=0`, `handle_parsing_errors=True`) with **6 SQLite-backed tools**:
 
-## 5. Folder Structure
+1. `list_doctors` — search active doctors by specialty or name.
+2. `get_available_slots` — retrieve live future open slots directly from SQLite.
+3. `book_appointment` — validate and atomically book a slot (`BEGIN IMMEDIATE`).
+4. `cancel_appointment` — verify registered phone, cancel, and restore slot.
+5. `check_appointment_status` — verify registered phone before returning booking details.
+6. `reschedule_appointment` — verify registered phone and atomically swap old/new slots.
+
+### Gemini Issues Fixed
+- **Retired model identifier:** Replaced shut-down `gemini-2.0-flash` with current GA **`gemini-3.8-flash`**, plus automatic detection/fallback for retired Gemini models and provider/model mismatches (e.g., `LLM_PROVIDER=google` paired with leftover `MODEL_NAME=gpt-4o-mini`).
+- **API key alias:** Supports both `GOOGLE_API_KEY` and `GEMINI_API_KEY`.
+- **Content-block output parsing:** Added `extract_text_output()` in `agent.py` because `langchain-google-genai` 4.x may return `AIMessage.content` / `AgentExecutor` output as a list of content blocks (`[{"type": "text", "text": "..."}]`) instead of a plain string.
+- **Friendly error mapping:** Added clear patient-safe handling for retired/404 model names, quota/429 rate limits, invalid API keys (401/403), timeouts, and output parsing exceptions (while logging securely with automatic key/phone redaction).
+
+## 3. Project Structure
 
 ```text
 medical-agent/
@@ -88,149 +82,64 @@ medical-agent/
     └── config.toml
 ```
 
-## 6. Local Setup Instructions
+## 4. Local Setup
 
-```bash
-# 1. Create virtual environment
+```powershell
 python -m venv .venv
-
-# 2. Activate (Windows PowerShell)
 .venv\Scripts\activate
-# (macOS/Linux: source .venv/bin/activate)
-
-# 3. Install dependencies
 pip install -r requirements.txt
+copy .env.example .env
 ```
 
-## 7. Environment Variable Configuration
+Edit `.env` and set:
 
-Copy `.env.example` to `.env` and fill in your credentials:
-
-```bash
-copy .env.example .env   # Windows
-# cp .env.example .env   # macOS/Linux
+```env
+LLM_PROVIDER=google
+MODEL_NAME=gemini-3.8-flash
+GOOGLE_API_KEY=your_real_gemini_api_key
+DATABASE_PATH=hospital.db
+STAFF_PASSCODE=your_chosen_staff_passcode
 ```
 
-Variables:
+*(Never commit `.env` or `hospital.db` to GitHub. Prefer `STAFF_PASSCODE_HASH` in shared environments.)*
 
-| Variable | Description | Default |
-|---|---|---|
-| `LLM_PROVIDER` | `openai` or `google` | `openai` |
-| `MODEL_NAME` | Model name for selected provider | `gpt-4o-mini` |
-| `OPENAI_API_KEY` | OpenAI API key (when `LLM_PROVIDER=openai`) | unset |
-| `GOOGLE_API_KEY` | Google AI Studio API key (when `LLM_PROVIDER=google`) | unset |
-| `DATABASE_PATH` | SQLite file path | `hospital.db` |
-| `LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING`, `ERROR` | `INFO` |
-| `ADMIN_USERNAME` | Optional Admin Dashboard username | disabled |
-| `ADMIN_PASSWORD` | Optional Admin Dashboard password | disabled |
+Initialize the database and run:
 
-Never commit `.env` to GitHub.
-
-## 8. Database Initialization
-
-```bash
+```powershell
 python database.py
-```
-
-This creates `hospital.db` with tables `doctors`, `appointments`, and `audit_logs`, indexes (including a partial unique index blocking double-bookings), and idempotently seeds:
-
-- **Dr. Sharma** – Cardiology
-- **Dr. Mehta** – Cardiology
-- **Dr. Iyer** – Dermatology
-- **Dr. Rao** – General
-
-Each doctor is seeded with 3 realistic future ISO 8601 appointment slots relative to today.
-
-## 9. Run the Streamlit App
-
-```bash
 streamlit run app.py
 ```
 
-Open the local URL shown in the terminal (typically `http://localhost:8501`).
+Optional FastAPI backend:
 
-## 10. Run the FastAPI Backend
-
-```bash
+```powershell
 uvicorn api:app --reload
 ```
 
-Interactive Swagger docs are available at `http://127.0.0.1:8000/docs`.
+Run automated tests (no paid API key required):
 
-- **GET `/health`** – Returns service, database, and LLM provider status.
-- **POST `/chat`** – Accepts `{"message": "...", "session_id": "..."}` and returns `{"response": "...", "session_id": "..."}`.
-
-## 11. Tool-Calling Implementation
-
-Every tool in `tools.py` is constructed with `StructuredTool.from_function` and a strict Pydantic `args_schema`. The LLM receives the JSON schema and chooses when to invoke each tool. All reads and writes go directly to SQLite using parameterized queries inside explicit `BEGIN IMMEDIATE` transactions.
-
-## 12. Conversation Memory
-
-- **Streamlit (`app.py`)** keeps per-user turns in `st.session_state["messages"]` and converts them to LangChain `HumanMessage` / `AIMessage` objects passed into `AgentExecutor` via `chat_history`.
-- **FastAPI (`api.py`)** keeps bounded per-session `chat_history` in a thread-safe `SessionHistoryStore`.
-- Conversation history is kept strictly separate from persistent appointment records in SQLite, and never substitutes for booking ownership verification (`verification_phone`).
-
-## 13. Testing Instructions
-
-```bash
+```powershell
 pytest -v
 ```
 
-All tests use isolated temporary SQLite databases and mocked LLM responses where applicable, so **no paid API key is required** to run the test suite.
+## 5. Streamlit Community Cloud Deployment
 
-## 14. GitHub Upload Instructions
-
-```bash
-git init
-git add .
-git commit -m "Initial commit: MediBook AI appointment booking chatbot"
-git branch -M main
-git remote add origin https://github.com/<your-username>/<your-repo-name>.git
-git push -u origin main
-```
-
-Before pushing, confirm `.env`, `*.db`, and `.streamlit/secrets.toml` are ignored by `.gitignore`.
-
-## 15. Streamlit Community Cloud Deployment
-
-1. Push the repository to GitHub.
-2. Go to [share.streamlit.io](https://share.streamlit.io) and connect your GitHub account.
-3. Click **New app**, select your repository, branch `main`, and main file path `app.py`.
-4. Streamlit Community Cloud automatically installs dependencies from `requirements.txt`.
-5. Open **Settings → Secrets** and add:
+1. Connect `https://github.com/Rutuja1423/Medical-chatbot` (branch `main`, main file `app.py`).
+2. Add your secrets in **Settings → Secrets**:
 
 ```toml
-LLM_PROVIDER = "openai"
-MODEL_NAME = "gpt-4o-mini"
-OPENAI_API_KEY = "sk-your-real-openai-key"
+LLM_PROVIDER = "google"
+MODEL_NAME = "gemini-3.8-flash"
+GOOGLE_API_KEY = "your-real-gemini-api-key"
 DATABASE_PATH = "hospital.db"
-# Optional admin dashboard credentials:
-# ADMIN_USERNAME = "admin"
-# ADMIN_PASSWORD = "use-a-strong-unique-password"
+STAFF_PASSCODE = "use-a-strong-passcode"
 ```
 
-6. Click **Save** and restart/redeploy the app. Verify the header badge shows your configured provider and test a doctor search query.
+> **Persistence Warning:** Local SQLite (`hospital.db`) on Streamlit Community Cloud is **ephemeral** and not guaranteed to survive restarts, sleep cycles, or redeployments. For persistent production storage, migrate `database.py` to a managed **PostgreSQL** service (e.g., Neon, Supabase, or AWS RDS) with connection pooling.
 
-> **Important Persistence Limitation:** Local SQLite files (`hospital.db`) on Streamlit Community Cloud are ephemeral and **not guaranteed to persist** across app restarts, sleeps, or redeployments. For persistent production storage, migrate `database.py` to a managed **PostgreSQL** database (e.g., Neon, Supabase, or AWS RDS) using `psycopg` and SQL connection pooling.
+## 6. Security Limitations (Prototype vs Production)
 
-## 16. Screenshots Placeholder
-
-> *Add screenshots of the Patient Assistant chat view, sidebar availability panel, booking confirmation, and Admin Dashboard here after running locally.*
-
-- `docs/screenshot-chat.png` *(placeholder)*
-- `docs/screenshot-admin.png` *(placeholder)*
-
-## 17. Known Limitations
-
-- SQLite is single-writer and ephemeral on serverless/cloud-hosted platforms like Streamlit Community Cloud.
-- Admin dashboard authentication uses environment-configured single credentials rather than enterprise SSO/OAuth.
-- Phone verification protects booking lookup/cancellation/rescheduling in the prototype, but real-world healthcare apps require SMS OTP verification and encryption at rest.
-- No HIPAA / DISHA / DPDP Act compliance certification, rate limiting, or WAF is included.
-
-## 18. Future Enhancements
-
-- Migrate persistence layer to managed **PostgreSQL** + Alembic migrations.
-- Add **SMS/WhatsApp OTP verification** and automated appointment reminders.
-- Integrate JWT/OAuth2 RBAC and per-user audit trails for staff portals.
-- Add multilingual support (Hindi, Tamil, Telugu, etc.) and voice input.
-- Add Docker / Compose deployment and CI/CD pipelines (GitHub Actions + pytest).
+- **Single shared passcode** for demo staff portal access — real hospital deployments require SSO/OAuth2, MFA, and per-user RBAC.
+- **No HIPAA / DISHA / DPDP Act compliance** certification, WAF, or rate limiting.
+- **Phone verification** protects booking lookup/changes in the prototype; production requires SMS/WhatsApp OTP and encryption at rest.
+- Full patient phone numbers are never shown in the staff dashboard or written to logs/audit entries.

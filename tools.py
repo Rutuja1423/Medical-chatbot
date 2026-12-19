@@ -16,11 +16,11 @@ from database import (
     DoctorNotFoundError,
     DuplicateBookingError,
     SlotUnavailableError,
-    book_appointment,
-    cancel_appointment,
-    get_booking,
-    list_doctors,
-    reschedule_appointment,
+    book_appointment as db_book_appointment,
+    cancel_appointment as db_cancel_appointment,
+    get_booking as db_get_booking,
+    list_doctors as db_list_doctors,
+    reschedule_appointment as db_reschedule_appointment,
 )
 from logger_config import get_logger
 from validation import ValidationError
@@ -32,13 +32,24 @@ class ListDoctorsInput(BaseModel):
     specialty: str = Field(
         default="",
         description=(
-            "Medical specialty to search (e.g., 'Cardiology', 'Dermatology', 'General'). "
-            "Leave empty or pass 'all' to list every doctor and available slot."
+            "Optional medical specialization or doctor name to filter by "
+            "(e.g., 'Cardiology', 'Dermatology', 'General', 'Dr. Sharma'). "
+            "Leave empty to list all active doctors."
         ),
     )
 
 
-class BookSlotInput(BaseModel):
+class GetAvailableSlotsInput(BaseModel):
+    doctor_or_specialty: str = Field(
+        default="",
+        description=(
+            "Doctor name (e.g., 'Dr. Sharma') or specialization (e.g., 'Cardiology') "
+            "to inspect live available appointment slots. Leave empty for all doctors."
+        ),
+    )
+
+
+class BookAppointmentInput(BaseModel):
     patient_name: str = Field(
         ...,
         description="Full name of the patient.",
@@ -49,54 +60,48 @@ class BookSlotInput(BaseModel):
     )
     doctor_name: str = Field(
         ...,
-        description="Exact doctor name retrieved from list_doctors_and_slots (e.g., 'Dr. Sharma').",
+        description="Exact doctor name retrieved from list_doctors or get_available_slots.",
     )
     slot_time: str = Field(
         ...,
-        description="Exact available appointment slot in ISO 8601 format (e.g., '2026-12-20T10:00:00').",
+        description="Exact available ISO 8601 appointment slot (e.g., '2026-12-20T10:00:00').",
     )
 
 
-class CancelBookingInput(BaseModel):
+class CancelAppointmentInput(BaseModel):
     booking_id: str = Field(
         ...,
         description="Booking ID to cancel (e.g., 'MED-A1B2C3D4').",
     )
     verification_phone: str = Field(
         default="",
-        description=(
-            "Registered phone number used when booking, to verify ownership before cancelling."
-        ),
+        description="Registered phone number used when booking, required to verify ownership.",
     )
 
 
-class GetBookingStatusInput(BaseModel):
+class CheckAppointmentStatusInput(BaseModel):
     booking_id: str = Field(
         ...,
         description="Booking ID to look up (e.g., 'MED-A1B2C3D4').",
     )
     verification_phone: str = Field(
         default="",
-        description=(
-            "Registered phone number used when booking. Required to protect patient privacy before returning details."
-        ),
+        description="Registered phone number used when booking, required for patient privacy.",
     )
 
 
-class RescheduleBookingInput(BaseModel):
+class RescheduleAppointmentInput(BaseModel):
     booking_id: str = Field(
         ...,
         description="Existing confirmed booking ID (e.g., 'MED-A1B2C3D4').",
     )
     new_slot_time: str = Field(
         ...,
-        description="New available appointment slot in ISO 8601 format retrieved from list_doctors_and_slots.",
+        description="New available ISO 8601 slot retrieved from get_available_slots.",
     )
     verification_phone: str = Field(
         default="",
-        description=(
-            "Registered phone number used when booking, to verify ownership before rescheduling."
-        ),
+        description="Registered phone number used when booking, required to verify ownership.",
     )
 
 
@@ -105,23 +110,25 @@ def _json_response(payload: dict) -> str:
 
 
 def create_tools(db_path: Optional[str] = None) -> list[StructuredTool]:
-    """Build the five LangChain database tools bound to an optional SQLite path."""
+    """Build the six LangChain database tools bound to an optional SQLite path."""
 
-    def _list_doctors_and_slots(specialty: str = "") -> str:
+    def _list_doctors(specialty: str = "") -> str:
         try:
-            doctors = list_doctors(specialty=specialty, db_path=db_path)
+            doctors = db_list_doctors(
+                specialty=specialty, db_path=db_path, active_only=True
+            )
             if not doctors:
                 return _json_response(
                     {
                         "success": True,
+                        "count": 0,
                         "doctors": [],
                         "message": (
-                            f"No doctors found matching '{specialty}'. "
-                            "Call list_doctors_and_slots with an empty specialty to see all available doctors."
+                            f"No active doctors found matching '{specialty}'. "
+                            "Call list_doctors with an empty string to see all active doctors."
                         ),
                     }
                 )
-
             return _json_response(
                 {
                     "success": True,
@@ -130,6 +137,52 @@ def create_tools(db_path: Optional[str] = None) -> list[StructuredTool]:
                         {
                             "name": doc["name"],
                             "specialty": doc["specialty"],
+                            "designation": doc["designation"],
+                            "experience_years": doc["experience_years"],
+                            "description": doc["description"],
+                            "open_slot_count": len(doc["available_slots"]),
+                        }
+                        for doc in doctors
+                    ],
+                }
+            )
+        except DatabaseError as exc:
+            logger.error("list_doctors failed: %s", exc)
+            return _json_response(
+                {"success": False, "error": "Unable to retrieve the doctor directory right now."}
+            )
+        except Exception as exc:
+            logger.exception("Unexpected error in list_doctors: %s", exc)
+            return _json_response(
+                {"success": False, "error": "An unexpected error occurred while listing doctors."}
+            )
+
+    def _get_available_slots(doctor_or_specialty: str = "") -> str:
+        try:
+            doctors = db_list_doctors(
+                specialty=doctor_or_specialty,
+                db_path=db_path,
+                active_only=True,
+            )
+            if not doctors:
+                return _json_response(
+                    {
+                        "success": True,
+                        "doctors": [],
+                        "message": (
+                            f"No active doctors found matching '{doctor_or_specialty}'."
+                        ),
+                    }
+                )
+            return _json_response(
+                {
+                    "success": True,
+                    "count": len(doctors),
+                    "doctors": [
+                        {
+                            "name": doc["name"],
+                            "specialty": doc["specialty"],
+                            "designation": doc["designation"],
                             "available_slots": doc["formatted_slots"],
                         }
                         for doc in doctors
@@ -137,24 +190,24 @@ def create_tools(db_path: Optional[str] = None) -> list[StructuredTool]:
                 }
             )
         except DatabaseError as exc:
-            logger.error("list_doctors_and_slots failed: %s", exc)
+            logger.error("get_available_slots failed: %s", exc)
             return _json_response(
-                {"success": False, "error": "Unable to retrieve doctor availability right now."}
+                {"success": False, "error": "Unable to retrieve live slot availability right now."}
             )
         except Exception as exc:
-            logger.exception("Unexpected error in list_doctors_and_slots: %s", exc)
+            logger.exception("Unexpected error in get_available_slots: %s", exc)
             return _json_response(
-                {"success": False, "error": "An unexpected error occurred while checking availability."}
+                {"success": False, "error": "An unexpected error occurred while checking slots."}
             )
 
-    def _book_slot(
+    def _book_appointment(
         patient_name: str,
         phone: str,
         doctor_name: str,
         slot_time: str,
     ) -> str:
         try:
-            booking = book_appointment(
+            booking = db_book_appointment(
                 patient_name=patient_name,
                 phone=phone,
                 doctor_name=doctor_name,
@@ -183,7 +236,7 @@ def create_tools(db_path: Optional[str] = None) -> list[StructuredTool]:
                 }
             )
         except Exception as exc:
-            logger.exception("Unexpected error in book_slot: %s", exc)
+            logger.exception("Unexpected error in book_appointment: %s", exc)
             return _json_response(
                 {
                     "success": False,
@@ -191,7 +244,7 @@ def create_tools(db_path: Optional[str] = None) -> list[StructuredTool]:
                 }
             )
 
-    def _cancel_booking(booking_id: str, verification_phone: str = "") -> str:
+    def _cancel_appointment(booking_id: str, verification_phone: str = "") -> str:
         if not verification_phone or not verification_phone.strip():
             return _json_response(
                 {
@@ -204,7 +257,7 @@ def create_tools(db_path: Optional[str] = None) -> list[StructuredTool]:
                 }
             )
         try:
-            result = cancel_appointment(
+            result = db_cancel_appointment(
                 booking_id=booking_id,
                 db_path=db_path,
                 verification_phone=verification_phone,
@@ -231,7 +284,7 @@ def create_tools(db_path: Optional[str] = None) -> list[StructuredTool]:
                 }
             )
         except Exception as exc:
-            logger.exception("Unexpected error in cancel_booking: %s", exc)
+            logger.exception("Unexpected error in cancel_appointment: %s", exc)
             return _json_response(
                 {
                     "success": False,
@@ -239,7 +292,7 @@ def create_tools(db_path: Optional[str] = None) -> list[StructuredTool]:
                 }
             )
 
-    def _get_booking_status(booking_id: str, verification_phone: str = "") -> str:
+    def _check_appointment_status(booking_id: str, verification_phone: str = "") -> str:
         if not verification_phone or not verification_phone.strip():
             return _json_response(
                 {
@@ -252,17 +305,12 @@ def create_tools(db_path: Optional[str] = None) -> list[StructuredTool]:
                 }
             )
         try:
-            booking = get_booking(
+            booking = db_get_booking(
                 booking_id=booking_id,
                 db_path=db_path,
                 verification_phone=verification_phone,
             )
-            return _json_response(
-                {
-                    "success": True,
-                    "booking": booking,
-                }
-            )
+            return _json_response({"success": True, "booking": booking})
         except (ValidationError, BookingNotFoundError, AuthorizationError) as exc:
             return _json_response({"success": False, "error": str(exc)})
         except DatabaseError:
@@ -273,15 +321,15 @@ def create_tools(db_path: Optional[str] = None) -> list[StructuredTool]:
                 }
             )
         except Exception as exc:
-            logger.exception("Unexpected error in get_booking_status: %s", exc)
+            logger.exception("Unexpected error in check_appointment_status: %s", exc)
             return _json_response(
                 {
                     "success": False,
-                    "error": "An unexpected error occurred while checking booking status.",
+                    "error": "An unexpected error occurred while checking appointment status.",
                 }
             )
 
-    def _reschedule_booking(
+    def _reschedule_appointment(
         booking_id: str,
         new_slot_time: str,
         verification_phone: str = "",
@@ -298,7 +346,7 @@ def create_tools(db_path: Optional[str] = None) -> list[StructuredTool]:
                 }
             )
         try:
-            result = reschedule_appointment(
+            result = db_reschedule_appointment(
                 booking_id=booking_id,
                 new_slot_time=new_slot_time,
                 db_path=db_path,
@@ -329,7 +377,7 @@ def create_tools(db_path: Optional[str] = None) -> list[StructuredTool]:
                 }
             )
         except Exception as exc:
-            logger.exception("Unexpected error in reschedule_booking: %s", exc)
+            logger.exception("Unexpected error in reschedule_appointment: %s", exc)
             return _json_response(
                 {
                     "success": False,
@@ -339,57 +387,74 @@ def create_tools(db_path: Optional[str] = None) -> list[StructuredTool]:
 
     return [
         StructuredTool.from_function(
-            func=_list_doctors_and_slots,
-            name="list_doctors_and_slots",
+            func=_list_doctors,
+            name="list_doctors",
             description=(
-                "Search doctors by medical specialty (or pass an empty string to see all doctors) "
-                "and retrieve their live available appointment slots directly from SQLite."
+                "Search active hospital doctors by specialization or doctor name "
+                "(or pass an empty string to list all active doctors with experience and descriptions)."
             ),
             args_schema=ListDoctorsInput,
         ),
         StructuredTool.from_function(
-            func=_book_slot,
-            name="book_slot",
+            func=_get_available_slots,
+            name="get_available_slots",
             description=(
-                "Book an available appointment slot in SQLite after collecting and confirming "
-                "patient name, valid Indian phone number, exact doctor name, and exact ISO 8601 slot time."
+                "Retrieve live available future appointment slots directly from SQLite "
+                "for a doctor name, specialization, or all active doctors."
             ),
-            args_schema=BookSlotInput,
+            args_schema=GetAvailableSlotsInput,
         ),
         StructuredTool.from_function(
-            func=_cancel_booking,
-            name="cancel_booking",
+            func=_book_appointment,
+            name="book_appointment",
+            description=(
+                "Book an available appointment slot in SQLite after collecting and explicitly confirming "
+                "patient name, valid Indian phone number, exact doctor name, and exact ISO 8601 slot time."
+            ),
+            args_schema=BookAppointmentInput,
+        ),
+        StructuredTool.from_function(
+            func=_cancel_appointment,
+            name="cancel_appointment",
             description=(
                 "Cancel an existing confirmed appointment by booking ID and registered phone number, "
                 "and restore the original slot to availability."
             ),
-            args_schema=CancelBookingInput,
+            args_schema=CancelAppointmentInput,
         ),
         StructuredTool.from_function(
-            func=_get_booking_status,
-            name="get_booking_status",
+            func=_check_appointment_status,
+            name="check_appointment_status",
             description=(
-                "Retrieve appointment details (patient name, doctor name, slot time, status) "
-                "for a booking ID after verifying the patient's registered phone number."
+                "Check appointment status and details (patient name, doctor, slot time, status) "
+                "after verifying the registered phone number."
             ),
-            args_schema=GetBookingStatusInput,
+            args_schema=CheckAppointmentStatusInput,
         ),
         StructuredTool.from_function(
-            func=_reschedule_booking,
-            name="reschedule_booking",
+            func=_reschedule_appointment,
+            name="reschedule_appointment",
             description=(
                 "Atomically reschedule an existing confirmed appointment to a new available slot "
                 "after verifying the registered phone number."
             ),
-            args_schema=RescheduleBookingInput,
+            args_schema=RescheduleAppointmentInput,
         ),
     ]
 
 
 # Default module-level tool instances bound to the configured database path.
 ALL_TOOLS: list[StructuredTool] = create_tools()
-list_doctors_and_slots = ALL_TOOLS[0]
-book_slot = ALL_TOOLS[1]
-cancel_booking = ALL_TOOLS[2]
-get_booking_status = ALL_TOOLS[3]
-reschedule_booking = ALL_TOOLS[4]
+list_doctors = ALL_TOOLS[0]
+get_available_slots = ALL_TOOLS[1]
+book_appointment = ALL_TOOLS[2]
+cancel_appointment = ALL_TOOLS[3]
+check_appointment_status = ALL_TOOLS[4]
+reschedule_appointment = ALL_TOOLS[5]
+
+# Backward-compatible aliases for existing callers.
+list_doctors_and_slots = get_available_slots
+book_slot = book_appointment
+cancel_booking = cancel_appointment
+get_booking_status = check_appointment_status
+reschedule_booking = reschedule_appointment
