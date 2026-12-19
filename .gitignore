@@ -1,0 +1,15 @@
+.env
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite3
+.pytest_cache/
+.streamlit/secrets.toml
+.DS_Store
+logs/
+*.log
