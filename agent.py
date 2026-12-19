@@ -93,9 +93,8 @@ def _build_llm(settings: Settings) -> BaseChatModel:
 
         return ChatGoogleGenerativeAI(
             model=settings.model_name,
-            temperature=settings.temperature,
             google_api_key=api_key,
-            timeout=30,
+            timeout=60,
             max_retries=2,
         )
 
@@ -254,11 +253,14 @@ def run_agent_turn(
             "error": None,
         }
 
+    active_settings = settings
     try:
         active_executor = executor or create_agent_executor(
             settings=settings,
             db_path=db_path,
         )
+        if active_settings is None:
+            active_settings = load_settings()
         current_dt = datetime.now().strftime("%A, %d %B %Y %I:%M %p")
         result = active_executor.invoke(
             {
@@ -289,7 +291,14 @@ def run_agent_turn(
             "error": None,
         }
     except Exception as exc:
-        logger.error("Agent turn failed (%s): %s", type(exc).__name__, exc)
+        provider = active_settings.llm_provider if active_settings else "unknown"
+        model = active_settings.model_name if active_settings else "unknown"
+        logger.exception(
+            "Agent turn failed (%s). Provider=%s Model=%s",
+            type(exc).__name__,
+            provider,
+            model,
+        )
         return {
             "output": _friendly_error_message(exc),
             "tools_used": [],
