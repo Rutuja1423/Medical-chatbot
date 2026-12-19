@@ -225,19 +225,19 @@ def run_agent_turn(
             "tools_used": tools_used,
             "error": None,
         }
+    
     except Exception as exc:
-    logger.exception(
-        "Agent turn failed. Provider=%s Model=%s",
-        (settings or load_settings()).llm_provider,
-        (settings or load_settings()).model_name,
-    )
+        logger.exception(
+            "Agent turn failed. Provider=%s Model=%s",
+            settings.llm_provider,
+            settings.model_name,
+        )
 
-    return {
-        "output": _friendly_error_message(exc),
-        "tools_used": [],
-        "error": type(exc).__name__,
-    }
-
+        return {
+            "output": _friendly_error_message(exc),
+            "tools_used": [],
+            "error": type(exc).__name__,
+        }
 
 def messages_to_history(messages: list[dict[str, str]]) -> list[BaseMessage]:
     """Convert Streamlit-style {role, content} messages into LangChain BaseMessage objects."""
